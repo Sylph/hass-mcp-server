@@ -990,9 +990,15 @@ class TestRestoreConfigBackup:
     async def test_restore_unknown_timestamp(self, tmp_path):
         (tmp_path / "mcp_backups").mkdir()
         hass = _make_hass(tmp_path)
-        result = await restore_config_backup(hass, {"timestamp": "nonexistent"})
+        result = await restore_config_backup(hass, {"timestamp": "2026-01-01_10-00-00-000000"})
         assert result["isError"] is True
         assert "not found" in result["content"][0]["text"]
+
+    async def test_restore_malformed_timestamp(self, tmp_path):
+        (tmp_path / "mcp_backups").mkdir()
+        hass = _make_hass(tmp_path)
+        result = await restore_config_backup(hass, {"timestamp": "nonexistent"})
+        assert "Invalid backup timestamp" in result["content"][0]["text"]
 
     async def test_restore_no_backups(self, tmp_path):
         hass = _make_hass(tmp_path)
@@ -1082,11 +1088,14 @@ class TestRestoreConfigBackup:
         (backup_dir / "automations.yaml").write_text("[]")
         hass = _make_hass(tmp_path)
 
-        with patch("shutil.copy2", side_effect=OSError("disk full")):
+        # Restore copies through a temp file (_copy_replace), not shutil.copy2.
+        with patch("shutil.copyfileobj", side_effect=OSError("disk full")):
             result = await restore_config_backup(hass, {})
             assert result["isError"] is True
 
         assert "Error restoring backup" in result["content"][0]["text"]
+        assert not list(tmp_path.glob(".*.mcp_tmp"))
+        assert not (tmp_path / "automations.yaml").exists()
 
     async def test_restore_creates_pre_restore_snapshot(self, tmp_path):
         """Pre-restore snapshot captures current state so user can roll back from a restore."""
@@ -1375,7 +1384,7 @@ class TestBatchEditConfigFiles:
         with (
             _mock_create_backup(),
             _mock_check_config(),
-            patch("pathlib.Path.write_text", side_effect=OSError("disk full")),
+            patch("os.fsync", side_effect=OSError("disk full")),
         ):
             result = await batch_edit_config_files(
                 hass, {"saves": [{"filename": "x.yaml", "content": "x: 1"}]}
@@ -1541,25 +1550,18 @@ class TestAtomicWrite:
         hass = _make_hass(tmp_path)
         with _mock_create_backup(), _mock_check_config():
             await save_config_file(hass, {"filename": "ok.yaml", "content": "key: value\n"})
-        # No leftover .ok.yaml.mcp_tmp anywhere
-        assert not (tmp_path / ".ok.yaml.mcp_tmp").exists()
+        # No leftover .ok.yaml.<random>.mcp_tmp anywhere
+        assert not list(tmp_path.glob(".*.mcp_tmp"))
         assert (tmp_path / "ok.yaml").read_text() == "key: value\n"
 
     async def test_save_cleans_up_temp_file_on_write_failure(self, tmp_path):
         hass = _make_hass(tmp_path)
-        original = Path.write_text
 
-        def fail_on_tmp(self, *args, **kwargs):
-            if self.name.startswith(".") and self.name.endswith(".mcp_tmp"):
-                # Create the temp file, then raise — simulates a partial write.
-                original(self, "partial", encoding="utf-8")
-                raise OSError("disk full")
-            return original(self, *args, **kwargs)
-
+        # fsync runs after the content is in the temp file: a partial write that fails.
         with (
             _mock_create_backup(),
             _mock_check_config(),
-            patch.object(Path, "write_text", fail_on_tmp),
+            patch("os.fsync", side_effect=OSError("disk full")),
         ):
             result = await save_config_file(hass, {"filename": "boom.yaml", "content": "x: 1"})
             assert result["isError"] is True
@@ -1567,24 +1569,17 @@ class TestAtomicWrite:
         assert "Error saving config file" in result["content"][0]["text"]
         # The original target was never touched, and the temp file was cleaned up.
         assert not (tmp_path / "boom.yaml").exists()
-        assert not (tmp_path / ".boom.yaml.mcp_tmp").exists()
+        assert not list(tmp_path.glob(".*.mcp_tmp"))
 
     async def test_save_swallows_unlink_failure_during_cleanup(self, tmp_path):
         """If temp cleanup itself fails, the original write error still propagates."""
         hass = _make_hass(tmp_path)
-        original_write = Path.write_text
-
-        def fail_after_temp_write(self, *args, **kwargs):
-            if self.name.startswith(".") and self.name.endswith(".mcp_tmp"):
-                original_write(self, "partial", encoding="utf-8")
-                raise OSError("disk full")
-            return original_write(self, *args, **kwargs)
 
         with (
             _mock_create_backup(),
             _mock_check_config(),
-            patch.object(Path, "write_text", fail_after_temp_write),
-            patch.object(Path, "unlink", side_effect=OSError("cleanup failed")),
+            patch("os.fsync", side_effect=OSError("disk full")),
+            patch("os.unlink", side_effect=OSError("cleanup failed")),
         ):
             result = await save_config_file(hass, {"filename": "boom.yaml", "content": "x: 1"})
             assert result["isError"] is True
@@ -1610,7 +1605,7 @@ class TestAtomicWrite:
         assert "Error saving config file" in result["content"][0]["text"]
         # Original file is intact — atomic write means partial state never reaches the target.
         assert (tmp_path / "existing.yaml").read_text() == "original: true\n"
-        assert not (tmp_path / ".existing.yaml.mcp_tmp").exists()
+        assert not list(tmp_path.glob(".*.mcp_tmp"))
 
 
 class TestRunsInExecutor:

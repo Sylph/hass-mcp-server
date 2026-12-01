@@ -13,6 +13,7 @@ from . import (
     error_result,
     register_tool,
 )
+from .config_files import _is_hardlink_to_secrets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -195,9 +196,17 @@ def _read_image_file_sync(hass: HomeAssistant, raw_path: str) -> bytes | str:
         return f"File '{raw_path}' does not exist"
     if not path.is_file():
         return f"'{raw_path}' is not a file"
+    # The extension check in get_image_file reads the requested name; a symlink
+    # such as 'snap.jpg' -> 'secrets.yaml' inside an allowed dir would pass it.
+    resolved = path.resolve()
+    if resolved.suffix.lower() not in _IMAGE_MIME_TYPES:
+        return f"'{raw_path}' resolves to a file that is not a supported image type"
+    # A hard link 'snap.jpg' to secrets.yaml resolves to itself and passes the suffix check.
+    if _is_hardlink_to_secrets(resolved, Path(hass.config.config_dir).resolve()):
+        return f"'{raw_path}' is a hard link to secrets.yaml and cannot be read"
 
-    size = path.stat().st_size
+    size = resolved.stat().st_size
     if size > _MAX_IMAGE_BYTES:
         return f"Image '{raw_path}' is too large ({size} bytes, max {_MAX_IMAGE_BYTES})"
 
-    return path.read_bytes()
+    return resolved.read_bytes()

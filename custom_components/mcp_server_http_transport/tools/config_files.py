@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import shutil
+import stat
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -115,9 +117,48 @@ def _resolve_safe(hass: HomeAssistant, filename: str) -> Path:
 
     config_dir = _config_dir(hass)
     path = config_dir / filename
+    root = config_dir.resolve()
+    resolved = path.resolve()
     # Paranoia check: resolved path must still be inside config_dir
-    if not path.resolve().is_relative_to(config_dir.resolve()):
+    if not resolved.is_relative_to(root):
         raise ValueError("Path traversal detected")
+    # Writes (temp file + rename) and deletes act on the entry at `path`, not on what
+    # it resolves to. Through a symlinked parent ('out' -> '/outside') that entry is
+    # outside config even when the file itself links back inside, so the directory
+    # that holds the entry must be inside config as well.
+    try:
+        parent_resolved = path.parent.resolve(strict=True)
+    except FileNotFoundError:
+        parent_resolved = path.parent.resolve()
+    if not parent_resolved.is_relative_to(root):
+        raise ValueError("Path traversal detected: the parent directory is outside config")
+    # Nor may the path pass through a linked folder that leaves config on the way,
+    # even if a later link leads back inside ('a' -> '/outside', '/outside/b' -> 'sub').
+    ancestor = config_dir
+    for part in Path(filename).parts[:-1]:
+        ancestor = ancestor / part
+        if ancestor.is_symlink() and not ancestor.resolve().is_relative_to(root):
+            raise ValueError(
+                f"Path traversal detected: '{ancestor.relative_to(config_dir).as_posix()}' "
+                "is a symlink to a folder outside config"
+            )
+    # A symlink inside the config dir can alias a blocked or non-YAML file under an
+    # innocent name (e.g. 'notes.yaml' -> 'secrets.yaml' or '.storage/auth'), so the
+    # name checks above are applied to the symlink's target as well.
+    target_name = resolved.name.lower()
+    target_reason = _BLOCKED_ANYWHERE.get(target_name)
+    if target_reason is None and resolved.parent == root:
+        target_reason = _BLOCKED_AT_ROOT.get(target_name)
+    if target_reason is not None:
+        raise ValueError(
+            f"Access to '{filename}' is blocked: it resolves to "
+            f"'{resolved.relative_to(root).as_posix()}', which {target_reason}"
+        )
+    if resolved.suffix.lower() not in _ALLOWED_SUFFIXES:
+        raise ValueError(f"Access to '{filename}' is blocked: it resolves to a non-YAML file")
+    # A hard link has no target to resolve, so only its inode shows it is secrets.
+    if _is_hardlink_to_secrets(resolved, root):
+        raise ValueError(f"Access to '{filename}' is blocked: it is a hard link to secrets.yaml")
     # The backup folder is managed by the backup/restore tools; editing snapshots
     # through the generic file tools would corrupt rollback state.
     if _BACKUP_DIR_NAME in path.resolve().relative_to(config_dir.resolve()).parts[:-1]:
@@ -148,22 +189,117 @@ _SKIP_DIRS = {
 _MAX_LIST_DEPTH = 6
 
 
-def _yaml_files_in(directory: Path) -> list[Path]:
+def _is_hardlink_to_secrets(path: Path, root: Path) -> bool:
+    """True if `path` is the same inode as a secrets file at the config root.
+
+    Name checks cannot see a hard link: it resolves to itself. Only the root-level
+    secrets files are compared; a hard link to some other sensitive file (such as
+    `.storage/auth`) is not detected.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_nlink < 2:
+        return False
+    for name in _SECRETS_FILES:
+        try:
+            secret = (root / name).stat()
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (secret.st_dev, secret.st_ino):
+            return True
+    return False
+
+
+def _backup_source_problem(entry: Path, root: Path) -> str | None:
+    """Why `entry` must not be copied into a snapshot, or None if it may be.
+
+    `shutil.copy2` follows symlinks, so the entry's name says nothing about what
+    gets copied: 'notes.yaml' -> 'secrets.yaml' would put secrets in the snapshot.
+    The checks therefore run on what the entry resolves to.
+    """
+    try:
+        resolved = entry.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return "it cannot be resolved"
+    if not resolved.is_relative_to(root):
+        return "it resolves outside the config directory"
+    if resolved.name.lower() in _SECRETS_FILES:
+        return "it resolves to a secrets file"
+    if resolved.suffix.lower() not in _ALLOWED_SUFFIXES:
+        return "it resolves to a non-YAML file"
+    if _is_hardlink_to_secrets(resolved, root):
+        return "it is a hard link to a secrets file"
+    return None
+
+
+def _yaml_files_in(directory: Path, skipped: list[str] | None = None) -> list[Path]:
     """Return sorted first-level YAML files for backups, excluding only secrets.
 
     Note: this is intentionally narrower than the block lists. Those lists
     keeps the AI from rewriting registry-owned files via the config tools, but
     those files MUST still be included in backups — otherwise a restore would
     silently drop the user's automations, scenes, or scripts. Only secrets are
-    excluded so they never end up in `mcp_backups/`.
+    excluded so they never end up in `mcp_backups/`, and that includes anything
+    aliasing them or pointing outside the config dir (see _backup_source_problem).
+    Excluded aliases are appended to `skipped` as 'name (reason)'.
     """
-    return sorted(
-        entry
-        for entry in directory.iterdir()
-        if entry.is_file()
-        and entry.suffix.lower() in _ALLOWED_SUFFIXES
-        and entry.name.lower() not in _SECRETS_FILES
-    )
+    root = directory.resolve()
+    files: list[Path] = []
+    for entry in directory.iterdir():
+        if not (
+            entry.is_file()
+            and entry.suffix.lower() in _ALLOWED_SUFFIXES
+            and entry.name.lower() not in _SECRETS_FILES
+        ):
+            continue
+        problem = _backup_source_problem(entry, root)
+        if problem is not None:
+            if skipped is not None:
+                skipped.append(f"{entry.name} ({problem})")
+            continue
+        files.append(entry)
+    return sorted(files)
+
+
+def _backup_root(config_dir: Path) -> Path:
+    """Return `<config>/mcp_backups`, refusing it if it is a symlink.
+
+    Snapshot containment is checked against this folder, so a symlinked
+    'mcp_backups' -> '/elsewhere' would move every backup, restore and cleanup there.
+    A link to a folder inside config is refused too: the file tools block only paths
+    that resolve under 'mcp_backups', so snapshots there would be editable by them.
+    A real directory here always resolves inside config, so no other check is needed.
+    """
+    backup_root = config_dir / _BACKUP_DIR_NAME
+    if backup_root.is_symlink():
+        raise ValueError(
+            f"'{_BACKUP_DIR_NAME}' is a symlink; refusing to use it as the backup folder"
+        )
+    return backup_root
+
+
+def _copy_replace(src: Path, dest: Path) -> None:
+    """Copy src over dest by writing a fresh temp file and renaming it into place.
+
+    `shutil.copy2(src, dest)` opens dest for writing, which follows a symlink and
+    writes into a hard link's shared inode. Renaming a new file over dest replaces
+    the link itself instead. The temp name comes from mkstemp (O_EXCL), so a
+    planted file or symlink cannot be written through either.
+    """
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".mcp_tmp")
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+            shutil.copyfileobj(inp, out)
+        shutil.copystat(src, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 async def _run_config_check(hass: HomeAssistant) -> dict[str, Any]:
@@ -175,39 +311,85 @@ async def _run_config_check(hass: HomeAssistant) -> dict[str, Any]:
     return {"valid": len(errors) == 0, "errors": errors}
 
 
-def _create_backup_sync(config_dir: Path) -> str | None:
-    """Snapshot all first-level YAML files into mcp_backups/; return relative path or None."""
-    files = _yaml_files_in(config_dir)
+def _create_backup_sync(config_dir: Path, skipped: list[str] | None = None) -> str | None:
+    """Snapshot all first-level YAML files into mcp_backups/; return relative path or None.
+
+    Aliases excluded from the snapshot are logged, and appended to `skipped` if given.
+    """
+    backup_root = _backup_root(config_dir)
+    excluded: list[str] = []
+    files = _yaml_files_in(config_dir, excluded)
+    if excluded:
+        _LOGGER.warning("Config backup skipped: %s", ", ".join(excluded))
+        if skipped is not None:
+            skipped.extend(excluded)
     if not files:
         return None
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
-    backup_dir = config_dir / _BACKUP_DIR_NAME / timestamp
+    backup_dir = backup_root / timestamp
     backup_dir.mkdir(parents=True, exist_ok=True)
     for src in files:
         shutil.copy2(src, backup_dir / src.name)
     return f"{_BACKUP_DIR_NAME}/{timestamp}"
 
 
+def _current_umask() -> int:
+    """Return the process umask without changing it.
+
+    `os.umask` can only be read by setting it, which races with other threads in
+    Home Assistant. Linux reports it in /proc/self/status; elsewhere assume 022.
+    """
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0o022
+
+
 def _atomic_write(path: Path, content: str) -> None:
     """Write content to path atomically via temp file + os.replace.
 
     Avoids leaving the target half-written if the process dies mid-write.
+
+    The temp file comes from mkstemp, the same pattern as `_copy_replace`: it is
+    created with O_CREAT|O_EXCL under a random name, so a file, symlink or hard link
+    planted at a temp name is never opened or written through (mkstemp moves on to
+    another name). A fixed name such as '.<name>.mcp_tmp' would follow a planted link
+    and let the caller's bytes land outside config or on secrets.yaml.
+
+    mkstemp creates the file 0600. The mode is set through the descriptor instead:
+    an existing regular file keeps its own mode, and a new file gets 0666 minus the
+    umask, as a plain open would have given it.
     """
     if not path.parent.is_dir():
         raise ValueError(
             f"Target directory '{path.parent.name}/' does not exist. "
             "Create it in Home Assistant first, or save into an existing directory"
         )
-    tmp = path.with_name(f".{path.name}.mcp_tmp")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".mcp_tmp")
     try:
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception:
-        if tmp.exists():
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
             try:
-                tmp.unlink()
-            except OSError:
-                pass
+                existing = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and stat.S_ISREG(existing.st_mode):
+                mode = stat.S_IMODE(existing.st_mode)
+            else:
+                mode = 0o666 & ~_current_umask()
+            os.fchmod(out.fileno(), mode)
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise
 
 
@@ -655,32 +837,34 @@ async def backup_config_files(hass: HomeAssistant, arguments: dict[str, Any]) ->
         return error_result(_DISABLED_MESSAGE)
     try:
         result = await hass.async_add_executor_job(_backup_and_list_sync, _config_dir(hass))
+        skipped_lines = []
+        if result["skipped"]:
+            skipped_lines = ["Skipped (not backed up):"] + [f"  - {s}" for s in result["skipped"]]
         if result["backup"] is None:
-            return {"content": [{"type": "text", "text": "No YAML files found to back up"}]}
+            text = "\n".join(["No YAML files found to back up", *skipped_lines])
+            return {"content": [{"type": "text", "text": text}]}
         files = result["files"]
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": (
-                        f"Backup created at '{result['backup']}' "
-                        f"({len(files)} files):\n" + "\n".join(f"  - {f}" for f in files)
-                    ),
-                }
+        text = "\n".join(
+            [
+                f"Backup created at '{result['backup']}' ({len(files)} files):",
+                *[f"  - {f}" for f in files],
+                *skipped_lines,
             ]
-        }
+        )
+        return {"content": [{"type": "text", "text": text}]}
     except Exception as e:
         return error_result(f"Error creating backup: {e}")
 
 
 def _backup_and_list_sync(config_dir: Path) -> dict[str, Any]:
     """Snapshot and list the files placed into the new backup directory."""
-    backup_path = _create_backup_sync(config_dir)
+    skipped: list[str] = []
+    backup_path = _create_backup_sync(config_dir, skipped)
     if backup_path is None:
-        return {"backup": None, "files": []}
+        return {"backup": None, "files": [], "skipped": skipped}
     backup_dir = config_dir / backup_path
     files = sorted(f.name for f in backup_dir.iterdir() if f.is_file())
-    return {"backup": backup_path, "files": files}
+    return {"backup": backup_path, "files": files, "skipped": skipped}
 
 
 @register_tool(
@@ -707,11 +891,17 @@ async def list_config_backups(hass: HomeAssistant, arguments: dict[str, Any]) ->
 
 def _list_backups_sync(config_dir: Path) -> list[dict[str, Any]]:
     """List backup snapshots and their contents, newest first. Empty list if no backups."""
-    backup_root = config_dir / _BACKUP_DIR_NAME
+    backup_root = _backup_root(config_dir)
     if not backup_root.exists():
         return []
+    # Snapshots are real directories made by this module; a symlinked one would list
+    # whatever folder it points at.
     backups = sorted(
-        (d for d in backup_root.iterdir() if d.is_dir() and _BACKUP_TS_RE.match(d.name)),
+        (
+            d
+            for d in backup_root.iterdir()
+            if not d.is_symlink() and d.is_dir() and _BACKUP_TS_RE.match(d.name)
+        ),
         key=lambda d: d.name,
         reverse=True,
     )
@@ -768,13 +958,17 @@ async def cleanup_config_backups(hass: HomeAssistant, arguments: dict[str, Any])
 
 def _cleanup_backups_sync(config_dir: Path, older_than_days: int) -> dict[str, list[str]] | None:
     """Remove backup snapshots older than older_than_days. Returns None if no backups exist."""
-    backup_root = config_dir / _BACKUP_DIR_NAME
+    backup_root = _backup_root(config_dir)
     if not backup_root.exists():
         return None
     cutoff = datetime.now() - timedelta(days=older_than_days)
     deleted: list[str] = []
     kept: list[str] = []
     for d in backup_root.iterdir():
+        # rmtree refuses a symlink, which would abort the whole cleanup; a link is not
+        # a snapshot this module made, so leave it alone.
+        if d.is_symlink():
+            continue
         if not d.is_dir() or not _BACKUP_TS_RE.match(d.name):
             continue
         try:
@@ -830,6 +1024,9 @@ async def restore_config_backup(hass: HomeAssistant, arguments: dict[str, Any]) 
             f"Restored {len(result['restored'])} files from backup '{result['backup_name']}':",
             *[f"  - {f}" for f in result["restored"]],
         ]
+        if result.get("skipped"):
+            lines.append("Skipped (not restored):")
+            lines.extend(f"  - {s}" for s in result.get("skipped"))
         if result["pre_restore"]:
             lines.append(f"Pre-restore snapshot: {result['pre_restore']}")
 
@@ -851,36 +1048,84 @@ async def restore_config_backup(hass: HomeAssistant, arguments: dict[str, Any]) 
 
 def _restore_backup_sync(config_dir: Path, timestamp: str | None) -> dict[str, Any]:
     """Pick a backup, snapshot the current state, copy backup files back. Returns a result dict."""
-    backup_root = config_dir / _BACKUP_DIR_NAME
+    try:
+        backup_root = _backup_root(config_dir)
+    except ValueError as e:
+        return {"error": str(e)}
     if not backup_root.exists():
         return {"error": "No backups found"}
 
     if timestamp is not None:
+        # The timestamp is joined onto a path, so anything but a snapshot name
+        # ('../includes', '/share/x') would restore from an arbitrary directory.
+        if not isinstance(timestamp, str) or not _BACKUP_TS_RE.fullmatch(timestamp):
+            return {
+                "error": (
+                    f"Invalid backup timestamp '{timestamp}'. "
+                    "Use a timestamp listed by list_config_backups"
+                )
+            }
         backup_dir = backup_root / timestamp
         if not backup_dir.is_dir():
             return {"error": f"Backup '{timestamp}' not found"}
     else:
+        # The latest snapshot as list_config_backups shows it: symlinks are skipped.
         candidates = sorted(
-            (d for d in backup_root.iterdir() if d.is_dir() and _BACKUP_TS_RE.match(d.name)),
+            (
+                d
+                for d in backup_root.iterdir()
+                if not d.is_symlink() and d.is_dir() and _BACKUP_TS_RE.match(d.name)
+            ),
             key=lambda d: d.name,
         )
         if not candidates:
             return {"error": "No backups found"}
         backup_dir = candidates[-1]
 
+    # A snapshot directory that is a symlink out of the backup folder is not a
+    # snapshot this module made.
+    if not backup_dir.resolve().is_relative_to(backup_root.resolve()):
+        return {"error": f"Backup '{backup_dir.name}' is outside the backup folder"}
+    # Nor is one that links to another folder inside it.
+    if backup_dir.is_symlink():
+        return {"error": f"Backup '{backup_dir.name}' is a symlink, not a snapshot"}
+
     pre_restore = _create_backup_sync(config_dir)
 
     restored: list[str] = []
+    skipped: list[str] = []
     for src in sorted(backup_dir.iterdir()):
+        # Snapshots hold copies (copy2 follows links), never symlinks, and never
+        # secrets; anything else in a snapshot folder was not put there by us.
+        if src.is_symlink():
+            continue
+        if src.name.lower() in _SECRETS_FILES:
+            continue
         if src.is_file() and src.suffix.lower() in _ALLOWED_SUFFIXES:
-            shutil.copy2(src, config_dir / src.name)
+            # copy2 always writes a new file, so a snapshot file has one link. One with
+            # more may be a hard link to secrets.yaml, and restoring it would turn it
+            # into an ordinary copy the read tools no longer recognise as secrets.
+            if src.lstat().st_nlink > 1:
+                skipped.append(f"{src.name} (hard link in the snapshot)")
+                continue
+            dest = config_dir / src.name
+            # Writing through a destination symlink would land wherever it points,
+            # possibly outside config or onto secrets.yaml. Leave the link alone.
+            if dest.is_symlink():
+                skipped.append(f"{src.name} (destination is a symlink)")
+                continue
+            _copy_replace(src, dest)
             restored.append(src.name)
 
     if not restored:
-        return {"error": f"Backup '{backup_dir.name}' contained no YAML files"}
+        error = f"Backup '{backup_dir.name}' contained no YAML files"
+        if skipped:
+            error = f"Backup '{backup_dir.name}': nothing restored. Skipped: " + ", ".join(skipped)
+        return {"error": error}
 
     return {
         "backup_name": backup_dir.name,
         "pre_restore": pre_restore,
         "restored": restored,
+        "skipped": skipped,
     }

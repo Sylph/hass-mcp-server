@@ -1,5 +1,18 @@
 # MCP Server for Home Assistant
 
+> **This is the `Sylph` fork** of [`ganhammar/hass-mcp-server`](https://github.com/ganhammar/hass-mcp-server).
+> It tracks upstream and adds one thing: path and link validation for the config-file, backup and image
+> tools. Everything else is upstream, unchanged.
+>
+> - **Versions** are `<upstream version>-sylph.<n>` (for example `v2.2.0-sylph.1` = upstream v2.2.0 plus
+>   that validation).
+> - **Updates:** upstream changes are merged only after a review; releases are built by this repo's
+>   `Create Release` workflow when the manifest version changes on `main`, and carry the zip HACS downloads.
+> - **Install with HACS:** add this repository as a custom repository (type Integration), download the latest
+>   `-sylph` release, restart Home Assistant. Remove an existing install from upstream first; its settings
+>   are kept.
+> - If upstream adopts equivalent fixes, this fork returns to plain upstream.
+
 Let an AI assistant such as Claude work with your Home Assistant: read what is going on, explain why something happened, and change automations, dashboards and devices for you. It is a custom integration that gives the assistant a set of tools for your Home Assistant, and it works wherever Home Assistant is reachable, including Claude on the web.
 
 ![Demo: Home Assistant is added to an assistant as a custom connector, Home Assistant's consent screen asks what the assistant, here a made-up one called Wren, may do and Look only is approved, and the question "Describe my home" is answered with the rooms on each floor, the lights that are on, the temperatures and an open balcony door, read through tools such as list_areas and search_entities. The assistant is illustrated; the Home Assistant screens and the data are real.](https://raw.githubusercontent.com/ganhammar/hass-mcp-server/main/docs/images/demo.gif)
